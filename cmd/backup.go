@@ -55,17 +55,6 @@ var backupCmd = &cobra.Command{
 				}
 			}
 
-			// A fresh dump right before the archive: the db worker has its own
-			// timer, so without this the archive carries a dump up to a full
-			// interval older than itself. A failed dump does not stop the files.
-			if dumper != nil {
-				if dumpPath, err := dumper.DumpAndCleanup(); err != nil {
-					lg.Error("DUMP before archive failed, the archive carries an OLD dump", zap.Error(err))
-				} else {
-					lg.Info("fresh dump for the archive", zap.String("file", dumpPath))
-				}
-			}
-
 			if cfg.Backups.After != "" {
 				defer func() {
 					cmd := exec.Command("bash", "-c", cfg.Backups.After)
@@ -73,6 +62,21 @@ var backupCmd = &cobra.Command{
 						lg.Error("AFTER script failed", zap.String("output", string(out)), zap.Error(err))
 					}
 				}()
+			}
+
+			// Keep cleanup and other dump writers out while 7z reads the inputs.
+			if dumper != nil {
+				unlock, err := dumper.Lock()
+				if err != nil {
+					lg.Error("cannot lock dump directory", zap.Error(err))
+					return
+				}
+				defer unlock()
+				if dumpPath, err := dumper.DumpAndCleanup(); err != nil {
+					lg.Error("DUMP before archive failed, the archive carries an OLD dump", zap.Error(err))
+				} else {
+					lg.Info("fresh dump for the archive", zap.String("file", dumpPath))
+				}
 			}
 
 			outPath, err := archiver.CreateArchive()

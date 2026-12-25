@@ -8,11 +8,19 @@ import (
 	"time"
 
 	"backupsync/internal/backup"
+	"backupsync/internal/config"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
+
+// Only delegate when the archive worker covers the full DB schedule.
+func archiveCoversDB(cfg config.Config) bool {
+	return cfg.Backups.DumpBefore && cfg.Backups.Interval > 0 &&
+		cfg.Backups.Interval <= cfg.DB.Interval && cfg.DB.Path != "" &&
+		pathInInputs(cfg.Backups.Inputs, cfg.DB.Path)
+}
 
 var dbCmd = &cobra.Command{
 	Use:   "db",
@@ -40,20 +48,37 @@ var dbCmd = &cobra.Command{
 
 		backuper := backup.NewDBackuper(lg, cfg.DB)
 
+		interval := cfg.DB.Interval
+		fallback := archiveCoversDB(cfg)
+		grace := min(time.Minute, interval/4)
+		if fallback {
+			interval = max(grace, time.Second)
+			lg.Info("backup owns scheduled dumps, db checks for overdue dumps", zap.Duration("poll", interval))
+		}
 		doBackup := func() {
-			outPath, err := backuper.CreateDump()
+			unlock, err := backuper.Lock()
 			if err != nil {
-				lg.Error("error creating database dump", zap.Error(err))
+				lg.Error("cannot lock dump directory", zap.Error(err))
 				return
 			}
-			lg.Info("database dump done", zap.String("file", outPath))
-
-			if err := backuper.CleanupOldBackups(); err != nil {
-				lg.Error("error cleaning up old backups", zap.Error(err))
+			defer unlock()
+			if fallback {
+				fresh, err := backuper.HasRecentDump(time.Now(), cfg.DB.Interval+grace)
+				if err != nil {
+					lg.Error("cannot check last dump", zap.Error(err))
+					return
+				}
+				if fresh {
+					return
+				}
+				lg.Warn("scheduled dump overdue, running fallback")
+			}
+			if _, err := backuper.DumpAndCleanup(); err != nil {
+				lg.Error("error creating database dump", zap.Error(err))
 			}
 		}
 
-		if cfg.DB.Immediate {
+		if cfg.DB.Immediate && !fallback {
 			doBackup()
 		}
 
@@ -62,7 +87,7 @@ var dbCmd = &cobra.Command{
 			return
 		}
 
-		ticker := time.NewTicker(cfg.DB.Interval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		ctx, cancel := context.WithCancel(context.Background())

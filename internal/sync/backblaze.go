@@ -1,6 +1,9 @@
 package sync
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,9 +14,15 @@ import (
 	"go.uber.org/zap"
 )
 
+type bucketAPI interface {
+	ListFileNames(string, int) (*backblaze.ListFilesResponse, error)
+	UploadHashedFile(string, map[string]string, io.Reader, string, int64) (*backblaze.File, error)
+	DeleteFileVersion(string, string) (*backblaze.FileStatus, error)
+}
+
 type BackBlaze struct {
 	client *backblaze.B2
-	bucket *backblaze.Bucket
+	bucket bucketAPI
 	logger *zap.Logger
 	config config.Backblaze
 	// prefixes of the files of THIS host (backups.prefix, db.prefix). The bucket
@@ -30,12 +39,14 @@ func NewBackBlaze(config config.Backblaze, prefixes []string, logger *zap.Logger
 		return nil, err
 	}
 
+	// A cached upload URL can expire between scheduled jobs.
+	client.MaxIdleUploads = 0
 	bucket, err := client.Bucket(config.Bucket)
 	if err != nil {
-		bucket, err = client.CreateBucket(config.Bucket, "allPrivate")
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
+	}
+	if bucket == nil {
+		return nil, errors.New("configured B2 bucket not found")
 	}
 
 	return &BackBlaze{
@@ -76,19 +87,22 @@ func (m *BackBlaze) uploadNewBackups() error {
 	}
 
 	uploaded := 0
+	var failures []error
 	for _, filePath := range files {
 		fileName := filepath.Base(filePath)
 
-		if existingFiles[fileName] {
-			continue
-		}
-
-		// an archive past the bucket retention stays on disk longer
-		// (backups.retention_days), and uploading it again would only make the
-		// cleanup delete it again: it went back and forth every day
 		info, err := os.Stat(filePath)
 		if err != nil {
-			m.logger.Error("failed to stat file", zap.String("file", fileName), zap.Error(err))
+			failures = append(failures, err)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if size, ok := existingFiles[fileName]; ok {
+			if size != info.Size() {
+				failures = append(failures, fmt.Errorf("remote size mismatch for %s", fileName))
+			}
 			continue
 		}
 		if expired(fileName, info.ModTime(), m.config.RetentionDays, time.Now()) {
@@ -98,18 +112,9 @@ func (m *BackBlaze) uploadNewBackups() error {
 
 		m.logger.Info("uploading new backup", zap.String("file", fileName))
 
-		file, err := os.Open(filePath)
-		if err != nil {
-			m.logger.Error("failed to open file", zap.String("file", fileName), zap.Error(err))
-			continue
-		}
-
 		start := time.Now()
-		_, err = m.bucket.UploadFile(fileName, nil, file)
-		file.Close()
-
-		if err != nil {
-			m.logger.Error("failed to upload file", zap.String("file", fileName), zap.Error(err))
+		if err := m.upload(filePath, time.Sleep); err != nil {
+			failures = append(failures, fmt.Errorf("upload %s: %w", fileName, err))
 		} else {
 			uploaded++
 			m.logger.Info("file uploaded", zap.String("file", fileName), zap.Duration("duration", time.Since(start)))
@@ -120,7 +125,7 @@ func (m *BackBlaze) uploadNewBackups() error {
 		m.logger.Info("upload summary", zap.Int("uploaded_count", uploaded))
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 func (m *BackBlaze) cleanupOldBackups() error {
@@ -153,15 +158,15 @@ func (m *BackBlaze) cleanupOldBackups() error {
 	return nil
 }
 
-func (m *BackBlaze) getRemoteFiles() (map[string]bool, error) {
+func (m *BackBlaze) getRemoteFiles() (map[string]int64, error) {
 	files, err := m.listAll()
 	if err != nil {
 		return nil, err
 	}
 
-	existing := make(map[string]bool, len(files))
+	existing := make(map[string]int64, len(files))
 	for _, file := range files {
-		existing[file.Name] = true
+		existing[file.Name] = file.ContentLength
 	}
 	return existing, nil
 }

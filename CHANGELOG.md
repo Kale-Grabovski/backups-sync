@@ -2,6 +2,18 @@
 
 Newest first. One section per day, plain English, what changed and why.
 
+## 2026-12-26
+
+### Fixed
+- On gate, the archive worker makes the scheduled dump. The db worker takes
+  over local dumps when they are overdue. Both lock the dump directory so
+  cleanup cannot remove a dump during compression. Only completed dumps and
+  archives appear under their final names.
+- Sync requests a fresh B2 upload URL and retries transient failures up to
+  three attempts. It checks for a completed upload after an ambiguous error.
+  A failed transfer stops remote cleanup for this cycle. One-shot sync
+  returns a nonzero exit code on failure.
+
 ## 2026-11-22
 
 ### Fixed

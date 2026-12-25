@@ -48,7 +48,7 @@ func (a *Archiver) CreateArchive() (string, error) {
 	}
 
 	outPath := a.generateOutputPath(shortHash)
-	if err := a.execute7z(outPath); err != nil {
+	if err := a.publishArchive(outPath); err != nil {
 		return "", err
 	}
 
@@ -90,6 +90,24 @@ func (a *Archiver) isBackupNeeded(currentHash string) bool {
 		zap.String("new_hash", currentHash),
 		zap.Duration("last_age", age))
 	return true
+}
+
+func (a *Archiver) publishArchive(outPath string) error {
+	// Hide the archive from sync until 7z has closed it successfully.
+	stage, err := os.MkdirTemp(filepath.Dir(outPath), ".archive-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	ready := filepath.Join(stage, filepath.Base(outPath))
+	if err := a.execute7z(ready); err != nil {
+		return err
+	}
+	if err := os.Rename(ready, outPath); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (a *Archiver) execute7z(outPath string) error {

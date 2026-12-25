@@ -53,6 +53,9 @@ var syncCmd = &cobra.Command{
 		}
 
 		if err := blazeSync.Run(); err != nil {
+			if cfg.BackBlaze.Interval <= 0 {
+				return err
+			}
 			lg.Error("initial backup cycle failed", zap.Error(err))
 		}
 

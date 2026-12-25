@@ -3,11 +3,13 @@ package backup
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"backupsync/internal/config"
@@ -29,7 +31,64 @@ func NewDBackuper(logger *zap.Logger, cfg config.DB) *DBackuper {
 	}
 }
 
-// CreateDump executes the backup process. Failure is not an option.
+// Lock serializes the separate db and backup processes without adding files to 7z.
+func (db *DBackuper) Lock() (func(), error) {
+	if err := os.MkdirAll(db.cfg.Path, 0755); err != nil {
+		return nil, err
+	}
+	dir, err := os.Open(db.cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return func() { dir.Close() }, nil
+}
+
+const dumpTime = "2006-01-02_15-04-05"
+
+func (db *DBackuper) HasRecentDump(now time.Time, maxAge time.Duration) (bool, error) {
+	entries, err := os.ReadDir(db.cfg.Path)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, db.cfg.Prefix) || !strings.HasSuffix(name, ".dump") {
+			continue
+		}
+		stamp := strings.TrimSuffix(strings.TrimPrefix(name, db.cfg.Prefix), ".dump")
+		if _, err := time.Parse(dumpTime, stamp); err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return false, err
+		}
+		age := now.Sub(info.ModTime())
+		if !info.Mode().IsRegular() || age < 0 || age > maxAge || info.Size() <= 5 {
+			continue
+		}
+		f, err := os.Open(filepath.Join(db.cfg.Path, name))
+		if err != nil {
+			return false, err
+		}
+		var head [5]byte
+		_, err = io.ReadFull(f, head[:])
+		f.Close()
+		if err != nil {
+			return false, err
+		}
+		if string(head[:]) == "PGDMP" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Publish only a completed custom-format dump.
 func (db *DBackuper) CreateDump() (string, error) {
 	if db.cfg.Database == "" || db.cfg.User == "" || db.cfg.ContainerName == "" {
 		return "", fmt.Errorf("database config incomplete: database=%s, user=%s, container=%s",
@@ -65,10 +124,11 @@ func (db *DBackuper) CreateDump() (string, error) {
 		cmd = exec.Command(dockerCmd, execArgs...)
 	}
 
-	outFile, err := os.Create(outPath)
+	outFile, err := os.CreateTemp(db.cfg.Path, ".pg-dump-*.partial")
 	if err != nil {
 		return "", fmt.Errorf("failed to create output file: %w", err)
 	}
+	defer os.Remove(outFile.Name())
 	defer outFile.Close()
 
 	cmd.Stdout = outFile
@@ -78,17 +138,28 @@ func (db *DBackuper) CreateDump() (string, error) {
 	db.lg.Debug("executing backup command", zap.String("command", cmd.String()))
 
 	if err := cmd.Run(); err != nil {
-		outFile.Close()    // Close before removing
-		os.Remove(outPath) // Burn the evidence of failure
 		return "", fmt.Errorf("pg_dump execution failed: %v, stderr: %s", err, stderr.String())
 	}
 
+	var header [5]byte
+	if _, err := outFile.ReadAt(header[:], 0); err != nil || string(header[:]) != "PGDMP" {
+		return "", fmt.Errorf("pg_dump produced no custom dump")
+	}
+	if err := outFile.Sync(); err != nil {
+		return "", err
+	}
+	if err := outFile.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(outFile.Name(), outPath); err != nil {
+		return "", err
+	}
 	db.lg.Info("database dump created successfully", zap.String("path", outPath))
 	return outPath, nil
 }
 
 func (db *DBackuper) generateOutputPath() string {
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	timestamp := time.Now().Format(dumpTime)
 	dumpName := fmt.Sprintf("%s%s.dump", db.cfg.Prefix, timestamp)
 	return filepath.Join(db.cfg.Path, dumpName)
 }
